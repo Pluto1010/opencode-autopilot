@@ -1,7 +1,22 @@
 import { SessionViewer } from './SessionViewer';
+import * as fs from 'fs';
+import * as path from 'path';
 
-const url = 'http://10.0.2.1:4096/';
-const viewer = new SessionViewer(url);
+let opencodeUrl = 'http://127.0.0.1:3100/';
+let ollamaUrl = 'http://127.0.0.1:11434';
+
+try {
+  const configPath = path.resolve(process.cwd(), 'config.json');
+  if (fs.existsSync(configPath)) {
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    if (config.opencode?.url) opencodeUrl = config.opencode.url;
+    if (config.ollama?.url) ollamaUrl = config.ollama.url;
+  }
+} catch (e) {
+  console.warn('Failed to parse config.json, using defaults.');
+}
+
+const viewer = new SessionViewer(opencodeUrl, ollamaUrl);
 
 const sessionIdArg = process.argv[2];
 

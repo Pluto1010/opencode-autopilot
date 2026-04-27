@@ -73,7 +73,7 @@ describe('SessionViewer', () => {
   let viewer: SessionViewer;
 
   beforeEach(() => {
-    viewer = new SessionViewer('http://10.0.2.1:4096/');
+    viewer = new SessionViewer('http://10.0.2.1:4096/', 'http://127.0.0.1:11434');
   });
 
   it('should fetch projects and sessions and map them together, including orphans, and sort by updated time', async () => {

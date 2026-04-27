@@ -1,10 +1,15 @@
 import inquirer from 'inquirer';
+import { Ollama } from 'ollama';
 
 export class SessionViewer {
   baseUrl: string;
+  ollama: Ollama;
+  ollamaUrl: string;
 
-  constructor(baseUrl: string) {
+  constructor(baseUrl: string, ollamaUrl: string) {
     this.baseUrl = baseUrl;
+    this.ollamaUrl = ollamaUrl;
+    this.ollama = new Ollama({ host: ollamaUrl });
   }
 
   async getProjects() {
@@ -112,11 +117,39 @@ export class SessionViewer {
     return choices;
   }
 
+  async generateSummary(events: any[]) {
+    try {
+      const prompt = `Please summarize the following opencode events concisely. Describe the reasoning process and the outcome:\n\n${JSON.stringify(events)}`;
+      const response = await this.ollama.chat({
+        model: 'gemma4:e4b',
+        messages: [{ role: 'user', content: prompt }],
+        stream: true
+      });
+
+      console.log(`\n\n--- [Ollama Summary Started] ---`);
+      for await (const part of response) {
+        process.stdout.write(part.message.content);
+      }
+      console.log(`\n--- [Ollama Summary Completed] ---\n`);
+    } catch (error: any) {
+      console.error(`\n[Ollama Error]: ${error.message}\n`);
+    }
+  }
+
   async subscribeToSession(sessionId: string, directory?: string) {
     console.log(`Subscribing to events for session ${sessionId}...`);
     if (directory && directory !== 'Unknown Project (global)' && directory !== '/') {
       console.log(`Using directory context: ${directory}`);
     }
+    
+    // Check Ollama connection
+    try {
+      const models = await this.ollama.list();
+      console.log(`Connected to Ollama at ${this.ollamaUrl} (Found ${models.models?.length || 0} models)`);
+    } catch (e) {
+      console.log(`Could not connect to Ollama: ${(e as Error).message}`);
+    }
+
     console.log(`Press CTRL+C to abort and exit.`);
 
     try {
@@ -133,6 +166,7 @@ export class SessionViewer {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let eventBucket: any[] = [];
 
       // Handle CTRL+C gracefully
       process.on('SIGINT', () => {
@@ -163,7 +197,28 @@ export class SessionViewer {
               const eventSessionId = event.properties?.sessionID || event.properties?.info?.id || event.properties?.session_id;
               
               if (eventSessionId === sessionId) {
-                console.log(`[Event] ${eventType || event.type}:`, JSON.stringify(event.properties || event));
+                const eventData = event.properties || event;
+                console.log(`[Event] ${eventType || event.type}:`, JSON.stringify(eventData));
+                
+                // Do not add effectively empty messages to the bucket
+                const isEffectivelyEmpty = Object.keys(eventData).length === 0 || 
+                  (Object.keys(eventData).length === 1 && (eventData.sessionID !== undefined || eventData.session_id !== undefined));
+                
+                if (!isEffectivelyEmpty) {
+                  eventBucket.push(eventData);
+                }
+
+                // Detect stop message
+                if (eventData.info?.finish === 'stop' || eventData.part?.reason === 'stop') {
+                  const workingMemory = [...eventBucket];
+                  eventBucket = []; // clear bucket
+                  
+                  // Only run summary if we have more than just the stop event itself
+                  if (workingMemory.length > 1) {
+                    // Run summary generation asynchronously
+                    this.generateSummary(workingMemory);
+                  }
+                }
               } else if (!eventSessionId) {
                 console.log(`[Global Event] ${eventType || event.type}:`, JSON.stringify(event.properties || event));
               } else {

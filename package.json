@@ -1,5 +1,5 @@
 {
-  "name": "session-viewer",
+  "name": "autopilot",
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
@@ -13,7 +13,8 @@
   "type": "module",
   "dependencies": {
     "@opencode-ai/sdk": "^1.14.28",
-    "inquirer": "^8.2.5"
+    "inquirer": "^8.2.5",
+    "ollama": "^0.6.3"
   },
   "devDependencies": {
     "@types/inquirer": "^8.2.5",
