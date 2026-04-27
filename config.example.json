@@ -1,0 +1,8 @@
+{
+  "opencode": {
+    "url": "http://<YOUR_OPENCODE_IP>:<PORT>/"
+  },
+  "ollama": {
+    "url": "http://<YOUR_OLLAMA_IP>:<PORT>"
+  }
+}
