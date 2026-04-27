@@ -4,5 +4,8 @@
   },
   "ollama": {
     "url": "http://<YOUR_OLLAMA_IP>:<PORT>"
+  },
+  "autopilot": {
+    "prompt": "Based on this summary, if the model is waiting for a simple confirmation to proceed, reply with 'continue'. Otherwise, reply with 'none'. Only output the exact reply string, nothing else."
   }
 }

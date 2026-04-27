@@ -4,6 +4,7 @@ import * as path from 'path';
 
 let opencodeUrl = 'http://127.0.0.1:3100/';
 let ollamaUrl = 'http://127.0.0.1:11434';
+let autopilotPrompt = "Based on this summary, if the model is waiting for a simple confirmation to proceed, reply with 'continue'. Otherwise, reply with 'none'. Only output the exact reply string, nothing else.";
 
 try {
   const configPath = path.resolve(process.cwd(), 'config.json');
@@ -11,12 +12,13 @@ try {
     const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
     if (config.opencode?.url) opencodeUrl = config.opencode.url;
     if (config.ollama?.url) ollamaUrl = config.ollama.url;
+    if (config.autopilot?.prompt) autopilotPrompt = config.autopilot.prompt;
   }
 } catch (e) {
   console.warn('Failed to parse config.json, using defaults.');
 }
 
-const viewer = new SessionViewer(opencodeUrl, ollamaUrl);
+const viewer = new SessionViewer(opencodeUrl, ollamaUrl, autopilotPrompt);
 
 const sessionIdArg = process.argv[2];
 

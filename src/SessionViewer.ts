@@ -5,11 +5,13 @@ export class SessionViewer {
   baseUrl: string;
   ollama: Ollama;
   ollamaUrl: string;
+  autopilotPrompt: string;
 
-  constructor(baseUrl: string, ollamaUrl: string) {
+  constructor(baseUrl: string, ollamaUrl: string, autopilotPrompt: string) {
     this.baseUrl = baseUrl;
     this.ollamaUrl = ollamaUrl;
     this.ollama = new Ollama({ host: ollamaUrl });
+    this.autopilotPrompt = autopilotPrompt;
   }
 
   async getProjects() {
@@ -117,7 +119,7 @@ export class SessionViewer {
     return choices;
   }
 
-  async generateSummary(events: any[]) {
+  async generateSummary(sessionId: string, events: any[]) {
     try {
       const prompt = `Please summarize the following opencode events concisely. Describe the reasoning process and the outcome:\n\n${JSON.stringify(events)}`;
       const response = await this.ollama.chat({
@@ -127,12 +129,54 @@ export class SessionViewer {
       });
 
       console.log(`\n\n--- [Ollama Summary Started] ---`);
+      let summary = '';
       for await (const part of response) {
         process.stdout.write(part.message.content);
+        summary += part.message.content;
       }
       console.log(`\n--- [Ollama Summary Completed] ---\n`);
+
+      // Evaluate whether to reply
+      if (this.autopilotPrompt && summary) {
+        const evalPrompt = `${this.autopilotPrompt}\n\nSummary:\n${summary}`;
+        const evalResponse = await this.ollama.chat({
+          model: 'gemma4:e4b',
+          messages: [{ role: 'user', content: evalPrompt }],
+          stream: false
+        });
+        const replyText = evalResponse.message.content.trim();
+        
+        console.log(`\n[Autopilot Eval] Decided reply: "${replyText}"`);
+        if (replyText.toLowerCase() !== 'none' && replyText !== '') {
+          await this.sendReply(sessionId, replyText);
+        }
+      }
     } catch (error: any) {
       console.error(`\n[Ollama Error]: ${error.message}\n`);
+    }
+  }
+
+  async sendReply(sessionId: string, text: string) {
+    try {
+      console.log(`\n[Autopilot] Sending reply to session ${sessionId}...`);
+      const url = `${this.baseUrl}session/${sessionId}/message`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ 
+          parts: [{ type: 'text', text }]
+        })
+      });
+      if (!res.ok) {
+        let errorBody = '';
+        try {
+          errorBody = await res.text();
+        } catch (e) {}
+        throw new Error(`Failed to send message: ${res.statusText}${errorBody ? ` - ${errorBody}` : ''}`);
+      }
+      console.log(`[Autopilot] Reply sent successfully.\n`);
+    } catch (error: any) {
+      console.error(`[Autopilot Error]: Could not send reply: ${error.message}\n`);
     }
   }
 
@@ -216,7 +260,7 @@ export class SessionViewer {
                   // Only run summary if we have more than just the stop event itself
                   if (workingMemory.length > 1) {
                     // Run summary generation asynchronously
-                    this.generateSummary(workingMemory);
+                    this.generateSummary(sessionId, workingMemory);
                   }
                 }
               } else if (!eventSessionId) {
