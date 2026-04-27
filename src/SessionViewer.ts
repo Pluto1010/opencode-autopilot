@@ -119,36 +119,119 @@ export class SessionViewer {
     return choices;
   }
 
-  async generateSummary(sessionId: string, events: any[]) {
+  /**
+   * Strip high-volume, low-signal fields from raw event data before sending to Ollama.
+   * Raw LLM output chunks (part.content) and tool output blobs can dominate the token
+   * budget while adding little summarization value.
+   */
+  slimEvents(events: any[]): any[] {
+    return events.map(e => {
+      const slim: any = {};
+      // Always keep the structural/metadata fields
+      if (e.type !== undefined) slim.type = e.type;
+      if (e.info !== undefined) {
+        // Drop large nested content but keep finish/status signals
+        slim.info = {
+          ...(e.info.finish !== undefined ? { finish: e.info.finish } : {}),
+          ...(e.info.error !== undefined ? { error: e.info.error } : {}),
+          ...(e.info.id !== undefined ? { id: e.info.id } : {}),
+          ...(e.info.parentID !== undefined ? { parentID: e.info.parentID } : {}),
+        };
+      }
+      if (e.part !== undefined) {
+        // Keep the part type and reason (stop/tool_use/etc) but drop raw text content
+        slim.part = {
+          ...(e.part.type !== undefined ? { type: e.part.type } : {}),
+          ...(e.part.reason !== undefined ? { reason: e.part.reason } : {}),
+          // Keep tool name/input (compact) but not tool output (can be huge)
+          ...(e.part.tool !== undefined ? { tool: e.part.tool } : {}),
+          ...(e.part.input !== undefined ? { input: e.part.input } : {}),
+          // Truncate any text content to a short preview
+          ...(e.part.content !== undefined
+            ? { content: String(e.part.content).slice(0, 200) }
+            : {}),
+        };
+      }
+      if (e.sessionID !== undefined) slim.sessionID = e.sessionID;
+      return slim;
+    });
+  }
+
+  async generateSummary(sessionId: string, events: any[], timeoutMs = 120_000) {
     try {
-      const prompt = `Please summarize the following opencode events concisely. Describe the reasoning process and the outcome:\n\n${JSON.stringify(events)}`;
+      const slimmed = this.slimEvents(events);
+      const prompt = `Please summarize the following opencode events concisely. Describe the reasoning process and the outcome:\n\n${JSON.stringify(slimmed)}`;
       const response = await this.ollama.chat({
         model: 'gemma4:e4b',
         messages: [{ role: 'user', content: prompt }],
-        stream: true
+        stream: true,
+        options: {
+          num_ctx: 32768,   // Use the model's larger context window
+          num_predict: 1024, // Keep the summary concise
+          temperature: 0.2,  // More deterministic for summarization
+        },
       });
 
       console.log(`\n\n--- [Ollama Summary Started] ---`);
       let summary = '';
-      for await (const part of response) {
-        process.stdout.write(part.message.content);
-        summary += part.message.content;
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        response.abort();
+      }, timeoutMs);
+
+      try {
+        for await (const part of response) {
+          process.stdout.write(part.message.content);
+          summary += part.message.content;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (timedOut) {
+        console.error(`\n[Ollama Error]: Summary timed out after ${timeoutMs / 1000}s\n`);
+        return;
       }
       console.log(`\n--- [Ollama Summary Completed] ---\n`);
 
       // Evaluate whether to reply
       if (this.autopilotPrompt && summary) {
         const evalPrompt = `${this.autopilotPrompt}\n\nSummary:\n${summary}`;
-        const evalResponse = await this.ollama.chat({
-          model: 'gemma4:e4b',
-          messages: [{ role: 'user', content: evalPrompt }],
-          stream: false
-        });
-        const replyText = evalResponse.message.content.trim();
-        
-        console.log(`\n[Autopilot Eval] Decided reply: "${replyText}"`);
-        if (replyText.toLowerCase() !== 'none' && replyText !== '') {
-          await this.sendReply(sessionId, replyText);
+        let evalTimedOut = false;
+        const evalTimer = setTimeout(() => {
+          evalTimedOut = true;
+          this.ollama.abort();
+        }, timeoutMs);
+        try {
+          const evalResponse = await this.ollama.chat({
+            model: 'gemma4:e4b',
+            messages: [{ role: 'user', content: evalPrompt }],
+            stream: false,
+            options: {
+              num_ctx: 8192,
+              num_predict: 512,
+              temperature: 0.2,
+            },
+          });
+          clearTimeout(evalTimer);
+          if (evalTimedOut) {
+            console.error(`\n[Ollama Error]: Eval timed out after ${timeoutMs / 1000}s\n`);
+            return;
+          }
+          const replyText = evalResponse.message.content.trim();
+
+          console.log(`\n[Autopilot Eval] Decided reply: "${replyText}"`);
+          if (replyText.toLowerCase() !== 'none' && replyText !== '') {
+            await this.sendReply(sessionId, replyText);
+          }
+        } catch (evalError: any) {
+          clearTimeout(evalTimer);
+          if (evalTimedOut) {
+            console.error(`\n[Ollama Error]: Eval timed out after ${timeoutMs / 1000}s\n`);
+          } else {
+            throw evalError;
+          }
         }
       }
     } catch (error: any) {
@@ -186,6 +269,9 @@ export class SessionViewer {
       console.log(`Using directory context: ${directory}`);
     }
     
+    // Track child sessions so their events aren't ignored
+    const trackedSessionIds = new Set<string>([sessionId]);
+    
     // Check Ollama connection
     try {
       const models = await this.ollama.list();
@@ -198,8 +284,8 @@ export class SessionViewer {
 
     try {
       const url = directory 
-        ? `${this.baseUrl}event?directory=${encodeURIComponent(directory)}` 
-        : `${this.baseUrl}event`;
+        ? `${this.baseUrl}event?directory=${encodeURIComponent(directory)}&reconnect=true` 
+        : `${this.baseUrl}event?reconnect=true`;
         
       const res = await fetch(url, {
         headers: { Accept: 'text/event-stream' }
@@ -221,7 +307,11 @@ export class SessionViewer {
 
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          console.log('Stream ended by server. Reconnecting in 5 seconds...');
+          setTimeout(() => this.subscribeToSession(sessionId, directory), 5000);
+          break;
+        }
         
         buffer += decoder.decode(value, { stream: true });
         let newLines = buffer.split('\n\n');
@@ -239,8 +329,17 @@ export class SessionViewer {
             try {
               const event = JSON.parse(data);
               const eventSessionId = event.properties?.sessionID || event.properties?.info?.id || event.properties?.session_id;
+              const parentId = event.properties?.info?.parentID;
               
-              if (eventSessionId === sessionId) {
+              // Track child sessions of our root session
+              if (parentId && trackedSessionIds.has(parentId) && eventSessionId) {
+                trackedSessionIds.add(eventSessionId);
+              }
+              if (event.properties?.info?.parentID && trackedSessionIds.has(event.properties.info.parentID)) {
+                trackedSessionIds.add(event.properties.info.id);
+              }
+              
+              if (eventSessionId && trackedSessionIds.has(eventSessionId)) {
                 const eventData = event.properties || event;
                 console.log(`[Event] ${eventType || event.type}:`, JSON.stringify(eventData));
                 
@@ -266,8 +365,8 @@ export class SessionViewer {
               } else if (!eventSessionId) {
                 console.log(`[Global Event] ${eventType || event.type}:`, JSON.stringify(event.properties || event));
               } else {
-                // To debug events from other sessions arriving in this stream:
-                // console.log(`[Ignored Event for ${eventSessionId}] ${eventType || event.type}`);
+                // Debug events from other sessions arriving in this stream
+                console.log(`[Other Session sess=${eventSessionId}] ${eventType || event.type}:`, JSON.stringify(event.properties || event).substring(0, 250));
               }
             } catch(e) {}
           }
